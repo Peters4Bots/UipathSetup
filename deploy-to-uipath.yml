@@ -1,0 +1,144 @@
+name: Deploy UiPath Package to Orchestrator (Windows)
+
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  deploy:
+    runs-on: windows-latest
+
+    steps:
+      # --------------------------------------------
+      # Checkout repository
+      # --------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # --------------------------------------------
+      # Download and Extract UiPath CLI (from your repo raw file)
+      # --------------------------------------------
+      - name: Setup UiPath CLI
+        id: setup_cli
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $setup = Join-Path $env:GITHUB_WORKSPACE "setup"
+          New-Item -ItemType Directory -Force -Path $setup | Out-Null
+
+          $nupkg = Join-Path $setup "UiPath.CLI.Windows.25.4.9364.27216.nupkg"
+
+          # ✅ FIXED: removed the trailing %22 / quote
+          $url = "https://raw.githubusercontent.com/Peters4Bots/UipathSetup/main/UiPath.CLI.Windows.25.4.9364.27216.nupkg"
+
+          Write-Host "Downloading UiPath CLI package from: $url"
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $url -OutFile $nupkg -Headers @{ Accept = 'application/octet-stream' }
+
+          if (-not (Test-Path $nupkg)) { throw "Download failed: $nupkg not found." }
+          $fi = Get-Item $nupkg
+          if ($fi.Length -lt 10000) { throw "Downloaded file looks too small ($($fi.Length) bytes). Likely got HTML/404 instead of nupkg." }
+
+          Write-Host "Download complete: $($fi.FullName) ($($fi.Length) bytes)"
+
+          # Extract UiPath CLI
+          $toolPath = Join-Path $env:USERPROFILE "uipath-cli-tools"
+          New-Item -ItemType Directory -Force -Path $toolPath | Out-Null
+
+          Write-Host "Extracting CLI from nupkg..."
+          Expand-Archive -LiteralPath $nupkg -DestinationPath $toolPath -Force
+
+          # Locate uipcli.exe
+          Write-Host "Searching for uipcli.exe..."
+          $exe = Get-ChildItem -Path $toolPath -Recurse -Filter "uipcli.exe" | Select-Object -First 1
+          if (-not $exe) { throw "uipcli.exe not found inside extracted package." }
+
+          Write-Host "✅ Found UiPath CLI at: $($exe.FullName)"
+          & "$($exe.FullName)" --version
+
+          # expose path as a step output
+          "uipcli_path=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      # --------------------------------------------
+      # Show available CLI commands
+      # --------------------------------------------
+      - name: Show UiPath CLI commands
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $uipcli = "${{ steps.setup_cli.outputs.uipcli_path }}"
+          & "$uipcli" --help
+
+      # --------------------------------------------
+      # Pack UiPath Project
+      # --------------------------------------------
+      - name: Pack UiPath Project
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $uipcli = "${{ steps.setup_cli.outputs.uipcli_path }}"
+          if (-not (Test-Path $uipcli)) { throw "UiPath CLI path not found: $uipcli" }
+
+          $projectPath = "${{ github.workspace }}"
+          $outDir = Join-Path $projectPath "output"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          Write-Host "Packing project..."
+          & "$uipcli" package pack "$projectPath" --output "$outDir"
+
+          Write-Host "Output folder contents:"
+          Get-ChildItem "$outDir" | Format-Table Name, Length, LastWriteTime
+
+      # --------------------------------------------
+      # Deploy UiPath Package to Orchestrator (External App auth)
+      # --------------------------------------------
+      - name: Deploy UiPath Package to Orchestrator
+        shell: pwsh
+        env:
+          UIP_ORCH_URL: "https://cloud.uipath.com/"
+          UIP_ORCH_ACC: "helpathomev2"       # Organization / Account name
+          UIP_ORCH_TENANT: "DefaultTenant"   # Tenant name
+          UIP_FOLDER: "RCM"                  # Orchestrator Folder (Organization Unit)
+          UIP_APP_ID: ${{ secrets.UIP_APP_ID }}
+          UIP_APP_SECRET: ${{ secrets.UIP_APP_SECRET }}
+          # Optional: override scopes; otherwise some newer CLI versions can default scopes automatically
+          UIP_APP_SCOPE: "OR.Folders OR.BackgroundTasks OR.Execution OR.Assets OR.Robots.Read OR.Machines.Read OR.Jobs OR.Settings.Read"
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $uipcli  = "${{ steps.setup_cli.outputs.uipcli_path }}"
+          $output  = Join-Path "${{ github.workspace }}" "output"
+          $package = Get-ChildItem $output -Filter *.nupkg | Select-Object -First 1
+
+          if (-not $package) { throw "No package found in output folder: $output" }
+          if (-not $env:UIP_APP_ID -or -not $env:UIP_APP_SECRET) { throw "Missing UIP_APP_ID or UIP_APP_SECRET secrets." }
+
+          Write-Host "Using package: $($package.FullName)"
+          Write-Host "Orch URL: $env:UIP_ORCH_URL"
+          Write-Host "Tenant:   $env:UIP_ORCH_TENANT"
+          Write-Host "Account:  $env:UIP_ORCH_ACC"
+          Write-Host "Folder:   $env:UIP_FOLDER"
+
+          & "$uipcli" package deploy `
+            "$($package.FullName)" `
+            "$env:UIP_ORCH_URL" `
+            "$env:UIP_ORCH_TENANT" `
+            --accountForApp "$env:UIP_ORCH_ACC" `
+            --applicationId "$env:UIP_APP_ID" `
+            --applicationSecret "$env:UIP_APP_SECRET" `
+            --applicationScope "$env:UIP_APP_SCOPE" `
+            --organizationUnit "$env:UIP_FOLDER" `
+            --traceLevel Information
+
+          Write-Host "✅ Deployment complete."
+
+      # --------------------------------------------
+      # Upload artifacts for traceability
+      # --------------------------------------------
+      - name: Upload Packed Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UiPath_Package_Output
+          path: ${{ github.workspace }}\output

@@ -1,0 +1,19 @@
+# Ignore specific directories
+.project/
+.screenshots/
+.settings/
+.storage/
+.storage/.runtime/
+.tmh/
+.entities/
+.local/
+*.dll
+.codedworkflows/
+################################################################################
+# Added by UiPath Studio
+# Prevent caching and local artifacts from being committed
+################################################################################
+.local
+################################################################################
+# End of UiPath Studio common ignores
+################################################################################
